@@ -1,0 +1,477 @@
+import json
+from datetime import datetime, date, timedelta
+from typing import List, Optional, Tuple
+from sqlalchemy.orm import Session
+from sqlalchemy import and_, func
+
+from .models import (
+    Child, Trip, HandoverRecord, ChildHandoverDetail, Alert,
+    Direction, HandoverStage, AlertType, AlertStatus,
+    STAGE_ORDER, STAGE_NAME, STAGE_TIMEOUT_MINUTES,
+)
+from . import schemas
+
+
+def get_child(db: Session, child_id: int) -> Optional[Child]:
+    return db.query(Child).filter(Child.id == child_id).first()
+
+
+def get_child_by_student_id(db: Session, student_id: str) -> Optional[Child]:
+    return db.query(Child).filter(Child.student_id == student_id).first()
+
+
+def list_children(db: Session, skip: int = 0, limit: int = 100) -> List[Child]:
+    return db.query(Child).offset(skip).limit(limit).all()
+
+
+def create_child(db: Session, obj_in: schemas.ChildCreate) -> Child:
+    db_obj = Child(**obj_in.model_dump())
+    db.add(db_obj)
+    db.commit()
+    db.refresh(db_obj)
+    return db_obj
+
+
+def get_trip(db: Session, trip_id: int) -> Optional[Trip]:
+    return db.query(Trip).filter(Trip.id == trip_id).first()
+
+
+def list_trips(
+    db: Session,
+    trip_date: Optional[date] = None,
+    direction: Optional[Direction] = None,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[Trip]:
+    query = db.query(Trip)
+    if trip_date:
+        query = query.filter(Trip.trip_date == trip_date)
+    if direction:
+        query = query.filter(Trip.direction == direction)
+    return query.order_by(Trip.trip_date.desc(), Trip.created_at.desc()).offset(skip).limit(limit).all()
+
+
+def create_trip(db: Session, obj_in: schemas.TripCreate) -> Trip:
+    db_obj = Trip(**obj_in.model_dump())
+    db.add(db_obj)
+    db.commit()
+    db.refresh(db_obj)
+    return db_obj
+
+
+def get_record_by_trip_and_stage(db: Session, trip_id: int, stage: HandoverStage) -> Optional[HandoverRecord]:
+    return (
+        db.query(HandoverRecord)
+        .filter(and_(HandoverRecord.trip_id == trip_id, HandoverRecord.stage == stage))
+        .first()
+    )
+
+
+def list_records_by_trip(db: Session, trip_id: int) -> List[HandoverRecord]:
+    return (
+        db.query(HandoverRecord)
+        .filter(HandoverRecord.trip_id == trip_id)
+        .order_by(HandoverRecord.handover_time.asc())
+        .all()
+    )
+
+
+def _get_previous_stage(direction: Direction, stage: HandoverStage) -> Optional[HandoverStage]:
+    order = STAGE_ORDER[direction]
+    try:
+        idx = order.index(stage)
+        return order[idx - 1] if idx > 0 else None
+    except ValueError:
+        return None
+
+
+def _validate_stage_order(db: Session, trip: Trip, stage: HandoverStage) -> Tuple[bool, str]:
+    order = STAGE_ORDER[trip.direction]
+    if stage not in order:
+        return False, f"阶段 {stage} 不属于 {trip.direction.value} 行程"
+
+    current_idx = order.index(stage)
+    for i in range(current_idx):
+        prev_stage = order[i]
+        prev_record = get_record_by_trip_and_stage(db, trip.id, prev_stage)
+        if not prev_record:
+            return False, f"请先完成【{STAGE_NAME[prev_stage]}】阶段的交接，再进行【{STAGE_NAME[stage]}】"
+
+    existing = get_record_by_trip_and_stage(db, trip.id, stage)
+    if existing:
+        return False, f"【{STAGE_NAME[stage]}】阶段已完成交接，不可重复提交"
+
+    return True, ""
+
+
+def _check_and_create_timeout_alerts(db: Session, trip: Trip, record: HandoverRecord):
+    order = STAGE_ORDER[trip.direction]
+    current_idx = order.index(record.stage)
+
+    if current_idx > 0:
+        prev_stage = order[current_idx - 1]
+        prev_record = get_record_by_trip_and_stage(db, trip.id, prev_stage)
+        if prev_record:
+            diff_minutes = (record.handover_time - prev_record.handover_time).total_seconds() / 60
+            timeout_limit = STAGE_TIMEOUT_MINUTES.get(prev_stage, 30)
+            if diff_minutes > timeout_limit:
+                _find_missing_children_and_alert(db, trip, prev_stage, prev_record, record)
+
+
+def _find_missing_children_and_alert(
+    db: Session,
+    trip: Trip,
+    stage: HandoverStage,
+    prev_record: HandoverRecord,
+    curr_record: HandoverRecord,
+):
+    prev_child_ids = set()
+    for d in prev_record.details:
+        if d.is_present:
+            prev_child_ids.add(d.child_id)
+
+    curr_child_ids = set()
+    for d in curr_record.details:
+        if d.is_present:
+            curr_child_ids.add(d.child_id)
+
+    missing_ids = prev_child_ids - curr_child_ids
+    for cid in missing_ids:
+        child = get_child(db, cid)
+        child_name = child.name if child else f"ID{cid}"
+        alert = Alert(
+            trip_id=trip.id,
+            stage=stage,
+            child_id=cid,
+            alert_type=AlertType.CHILD_MISSING,
+            alert_level=3,
+            message=f"【脱节预警】孩子【{child_name}】在【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接过程中失联！上一棒登记在册但本棒未点名到。",
+            status=AlertStatus.PENDING,
+            triggered_at=datetime.now(),
+        )
+        db.add(alert)
+
+    extra_ids = curr_child_ids - prev_child_ids
+    for cid in extra_ids:
+        child = get_child(db, cid)
+        child_name = child.name if child else f"ID{cid}"
+        alert = Alert(
+            trip_id=trip.id,
+            stage=curr_record.stage,
+            child_id=cid,
+            alert_type=AlertType.COUNT_MISMATCH,
+            alert_level=1,
+            message=f"【人数异常】孩子【{child_name}】在【{STAGE_NAME[curr_record.stage]}】阶段突然出现，但未在【{STAGE_NAME[stage]}】登记！请核实身份。",
+            status=AlertStatus.PENDING,
+            triggered_at=datetime.now(),
+        )
+        db.add(alert)
+
+    if missing_ids or extra_ids:
+        alert = Alert(
+            trip_id=trip.id,
+            stage=curr_record.stage,
+            alert_type=AlertType.STAGE_TIMEOUT,
+            alert_level=2,
+            message=f"【脱节】【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接超时或人数不一致，缺失{len(missing_ids)}人，多出{len(extra_ids)}人，请立即追查！",
+            status=AlertStatus.PENDING,
+            triggered_at=datetime.now(),
+        )
+        db.add(alert)
+
+
+def create_handover_record(db: Session, obj_in: schemas.HandoverRecordCreate) -> HandoverRecord:
+    trip = get_trip(db, obj_in.trip_id)
+    if not trip:
+        raise ValueError(f"行程 ID {obj_in.trip_id} 不存在")
+
+    ok, msg = _validate_stage_order(db, trip, obj_in.stage)
+    if not ok:
+        raise ValueError(msg)
+
+    present_children = [d for d in obj_in.child_details if d.is_present]
+    counted = len(present_children)
+    expected = obj_in.expected_count if obj_in.expected_count > 0 else counted
+
+    child_ids_present = json.dumps([d.child_id for d in present_children], ensure_ascii=False)
+
+    record_data = obj_in.model_dump(exclude={"child_details"})
+    record_data["counted_children"] = counted
+    record_data["expected_count"] = expected
+    record_data["count_match"] = counted == expected
+    record_data["child_ids_present"] = child_ids_present
+
+    db_record = HandoverRecord(**record_data)
+    db.add(db_record)
+    db.flush()
+
+    for detail_in in obj_in.child_details:
+        detail = ChildHandoverDetail(
+            record_id=db_record.id,
+            child_id=detail_in.child_id,
+            stage=obj_in.stage,
+            trip_id=obj_in.trip_id,
+            is_present=detail_in.is_present,
+            handover_time=obj_in.handover_time,
+            remark=detail_in.remark,
+        )
+        db.add(detail)
+
+    _check_and_create_timeout_alerts(db, trip, db_record)
+
+    order = STAGE_ORDER[trip.direction]
+    if db_record.stage == order[-1]:
+        _finalize_trip(db, trip)
+
+    db.commit()
+    db.refresh(db_record)
+    return db_record
+
+
+def _finalize_trip(db: Session, trip: Trip):
+    order = STAGE_ORDER[trip.direction]
+    all_done = all(get_record_by_trip_and_stage(db, trip.id, s) for s in order)
+    if all_done:
+        trip.is_closed = True
+        trip.closed_at = datetime.now()
+
+
+def list_alerts(
+    db: Session,
+    status: Optional[AlertStatus] = None,
+    trip_date: Optional[date] = None,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[Alert]:
+    query = db.query(Alert).join(Trip, Alert.trip_id == Trip.id)
+    if status:
+        query = query.filter(Alert.status == status)
+    if trip_date:
+        query = query.filter(Trip.trip_date == trip_date)
+    return query.order_by(Alert.triggered_at.desc()).offset(skip).limit(limit).all()
+
+
+def get_alert(db: Session, alert_id: int) -> Optional[Alert]:
+    return db.query(Alert).filter(Alert.id == alert_id).first()
+
+
+def update_alert(db: Session, alert_id: int, obj_in: schemas.AlertUpdate) -> Optional[Alert]:
+    alert = get_alert(db, alert_id)
+    if not alert:
+        return None
+    update_data = obj_in.model_dump(exclude_unset=True)
+    if obj_in.status in (AlertStatus.RESOLVED, AlertStatus.IGNORED):
+        update_data["resolved_at"] = datetime.now()
+    for k, v in update_data.items():
+        setattr(alert, k, v)
+    db.commit()
+    db.refresh(alert)
+    return alert
+
+
+def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
+    trip = get_trip(db, trip_id)
+    if not trip:
+        return None
+
+    records = list_records_by_trip(db, trip_id)
+    alerts = db.query(Alert).filter(Alert.trip_id == trip_id, Alert.status == AlertStatus.PENDING).all()
+
+    order = STAGE_ORDER[trip.direction]
+    stage_completion = {}
+    has_disconnection = False
+
+    for i, stage in enumerate(order):
+        record = get_record_by_trip_and_stage(db, trip_id, stage)
+        done = record is not None
+        timeout = False
+
+        if done and i > 0:
+            prev_stage = order[i - 1]
+            prev_record = get_record_by_trip_and_stage(db, trip_id, prev_stage)
+            if prev_record and record:
+                diff = (record.handover_time - prev_record.handover_time).total_seconds() / 60
+                if diff > STAGE_TIMEOUT_MINUTES.get(prev_stage, 30):
+                    timeout = True
+                    has_disconnection = True
+
+        stage_completion[stage.value] = {
+            "stage_name": STAGE_NAME[stage],
+            "done": done,
+            "timeout": timeout,
+            "record_id": record.id if record else None,
+        }
+
+    unresolved_alerts = [a for a in alerts if a.alert_type in (AlertType.STAGE_TIMEOUT, AlertType.CHILD_MISSING)]
+    if unresolved_alerts:
+        has_disconnection = True
+
+    return {
+        "trip": trip,
+        "records": records,
+        "alerts": alerts,
+        "stage_completion": stage_completion,
+        "has_disconnection": has_disconnection,
+    }
+
+
+def compute_daily_stats(db: Session, stat_date: date) -> schemas.DailyStats:
+    trips = db.query(Trip).filter(Trip.trip_date == stat_date).all()
+
+    total = len(trips)
+    go_trips = sum(1 for t in trips if t.direction == Direction.GO)
+    return_trips = sum(1 for t in trips if t.direction == Direction.RETURN)
+
+    completed = 0
+    disconnection_count = 0
+
+    for trip in trips:
+        detail = get_trip_detail(db, trip.id)
+        if trip.is_closed:
+            completed += 1
+        if detail and detail["has_disconnection"]:
+            disconnection_count += 1
+
+    completion_rate = (completed / total * 100) if total > 0 else 0.0
+
+    alert_count = (
+        db.query(Alert)
+        .join(Trip, Alert.trip_id == Trip.id)
+        .filter(Trip.trip_date == stat_date)
+        .count()
+    )
+
+    return schemas.DailyStats(
+        stat_date=stat_date,
+        total_trips=total,
+        completed_trips=completed,
+        disconnection_count=disconnection_count,
+        completion_rate=round(completion_rate, 2),
+        go_trips=go_trips,
+        return_trips=return_trips,
+        alert_count=alert_count,
+    )
+
+
+def _find_child_trips_on_date(db: Session, child_id: int, trace_date: date) -> List[Trip]:
+    go_first_stage = STAGE_ORDER[Direction.GO][0]
+    ret_first_stage = STAGE_ORDER[Direction.RETURN][0]
+
+    present_trip_ids = set()
+    rows = (
+        db.query(ChildHandoverDetail.trip_id)
+        .join(Trip, ChildHandoverDetail.trip_id == Trip.id)
+        .filter(and_(
+            ChildHandoverDetail.child_id == child_id,
+            ChildHandoverDetail.is_present == True,
+            Trip.trip_date == trace_date,
+            ChildHandoverDetail.stage.in_([go_first_stage, ret_first_stage]),
+        ))
+        .all()
+    )
+    for r in rows:
+        present_trip_ids.add(r[0])
+
+    if not present_trip_ids:
+        all_rows = (
+            db.query(ChildHandoverDetail.trip_id)
+            .join(Trip, ChildHandoverDetail.trip_id == Trip.id)
+            .filter(and_(
+                ChildHandoverDetail.child_id == child_id,
+                Trip.trip_date == trace_date,
+            ))
+            .distinct()
+            .all()
+        )
+        for r in all_rows:
+            present_trip_ids.add(r[0])
+
+    if not present_trip_ids:
+        return []
+
+    trips = (
+        db.query(Trip)
+        .filter(and_(Trip.id.in_(list(present_trip_ids)), Trip.trip_date == trace_date))
+        .order_by(Trip.direction.asc(), Trip.created_at.asc())
+        .all()
+    )
+    return trips
+
+
+def get_child_trace(db: Session, child_id: int, trace_date: date) -> Optional[schemas.ChildTrace]:
+    child = get_child(db, child_id)
+    if not child:
+        return None
+
+    trips = _find_child_trips_on_date(db, child_id, trace_date)
+
+    go_trace: List[schemas.ChildTracePoint] = []
+    return_trace: List[schemas.ChildTracePoint] = []
+    missing_stages: List[str] = []
+
+    for trip in trips:
+        order = STAGE_ORDER[trip.direction]
+        bucket = go_trace if trip.direction == Direction.GO else return_trace
+        trip_missing = []
+
+        for stage in order:
+            detail = (
+                db.query(ChildHandoverDetail)
+                .filter(and_(
+                    ChildHandoverDetail.trip_id == trip.id,
+                    ChildHandoverDetail.stage == stage,
+                    ChildHandoverDetail.child_id == child_id,
+                ))
+                .first()
+            )
+            record = get_record_by_trip_and_stage(db, trip.id, stage)
+
+            is_present = detail.is_present if detail else False
+            handover_time = None
+            if detail and detail.handover_time:
+                handover_time = detail.handover_time
+            elif record:
+                handover_time = record.handover_time
+
+            bucket.append(schemas.ChildTracePoint(
+                trip_id=trip.id,
+                trip_date=trace_date,
+                direction=trip.direction,
+                stage=stage,
+                stage_name=STAGE_NAME[stage],
+                handover_time=handover_time,
+                is_present=is_present,
+                handover_from=record.handover_from if record else None,
+                handover_to=record.handover_to if record else None,
+                remark=detail.remark if detail else None,
+            ))
+
+            if not detail or not detail.is_present:
+                direction_label = "去程" if trip.direction == Direction.GO else "返程"
+                trip_missing.append(f"{direction_label}-{STAGE_NAME[stage]}")
+
+        missing_stages.extend(trip_missing)
+
+    go_complete = len(go_trace) > 0 and all(p.is_present for p in go_trace) and len(go_trace) == len(STAGE_ORDER[Direction.GO])
+    return_complete = len(return_trace) > 0 and all(p.is_present for p in return_trace) and len(return_trace) == len(STAGE_ORDER[Direction.RETURN])
+
+    return schemas.ChildTrace(
+        child_id=child_id,
+        child_name=child.name,
+        trace_date=trace_date,
+        go_trace=go_trace,
+        return_trace=return_trace,
+        go_complete=go_complete,
+        return_complete=return_complete,
+        missing_stages=missing_stages,
+    )
+
+
+def list_dates_with_data(db: Session) -> List[date]:
+    rows = (
+        db.query(Trip.trip_date)
+        .distinct()
+        .order_by(Trip.trip_date.desc())
+        .all()
+    )
+    return [r[0] for r in rows]
