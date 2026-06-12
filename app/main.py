@@ -5,7 +5,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
 from .database import engine, Base, get_db
-from .models import Direction, HandoverStage, AlertStatus
+from .models import (
+    Direction, HandoverStage, AlertStatus,
+    AccountabilityStatus, DisconnectionType,
+)
 from . import schemas, crud
 
 Base.metadata.create_all(bind=engine)
@@ -168,6 +171,84 @@ def get_stats_range(
             "overall_completion_rate": round(overall_rate, 2),
         },
     }
+
+
+@app.get("/api/accountability", tags=["追责管理"])
+def list_accountability(
+    status: Optional[AccountabilityStatus] = Query(None, description="按状态筛选"),
+    responsible_person: Optional[str] = Query(None, description="按责任人筛选"),
+    stop_name: Optional[str] = Query(None, description="按站点筛选"),
+    disconnection_type: Optional[DisconnectionType] = Query(None, description="按脱节类型筛选"),
+    trip_date: Optional[date] = Query(None, description="按行程日期筛选"),
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    records = crud.list_accountability_records(
+        db,
+        status=status,
+        responsible_person=responsible_person,
+        stop_name=stop_name,
+        disconnection_type=disconnection_type,
+        trip_date=trip_date,
+        skip=skip,
+        limit=limit,
+    )
+    return [schemas.AccountabilityRecordWithNames.from_orm(r) for r in records]
+
+
+@app.get("/api/accountability/{record_id}", tags=["追责管理"])
+def get_accountability(record_id: int, db: Session = Depends(get_db)):
+    obj = crud.get_accountability(db, record_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="追责记录不存在")
+    return schemas.AccountabilityRecordWithNames.from_orm(obj)
+
+
+@app.post("/api/accountability", response_model=schemas.AccountabilityRecord, tags=["追责管理"])
+def create_accountability(
+    obj_in: schemas.AccountabilityRecordCreate, db: Session = Depends(get_db)
+):
+    return crud.create_accountability_record(db, obj_in)
+
+
+@app.put("/api/accountability/{record_id}/submit", tags=["追责管理"])
+def submit_accountability(
+    record_id: int,
+    obj_in: schemas.AccountabilityRecordSubmit,
+    db: Session = Depends(get_db),
+):
+    try:
+        obj = crud.submit_accountability(db, record_id, obj_in)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not obj:
+        raise HTTPException(status_code=404, detail="追责记录不存在")
+    return schemas.AccountabilityRecordWithNames.from_orm(obj)
+
+
+@app.put("/api/accountability/{record_id}/review", tags=["追责管理"])
+def review_accountability(
+    record_id: int,
+    obj_in: schemas.AccountabilityRecordReview,
+    db: Session = Depends(get_db),
+):
+    try:
+        obj = crud.review_accountability(db, record_id, obj_in)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not obj:
+        raise HTTPException(status_code=404, detail="追责记录不存在")
+    return schemas.AccountabilityRecordWithNames.from_orm(obj)
+
+
+@app.get("/api/stats/disconnection", response_model=schemas.DisconnectionStats, tags=["统计分析"])
+def get_disconnection_stats(
+    start_date: date = Query(..., description="开始日期 YYYY-MM-DD"),
+    end_date: date = Query(..., description="结束日期 YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+):
+    return crud.compute_disconnection_stats(db, start_date, end_date)
 
 
 @app.post("/api/seed", tags=["系统"])

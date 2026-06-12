@@ -63,6 +63,19 @@ class AlertStatus(str, enum.Enum):
     IGNORED = "ignored"
 
 
+class AccountabilityStatus(str, enum.Enum):
+    PENDING_SUBMISSION = "pending_submission"
+    PENDING_REVIEW = "pending_review"
+    CLOSED = "closed"
+    REJECTED = "rejected"
+
+
+class DisconnectionType(str, enum.Enum):
+    CHILD_MISSING = "child_missing"
+    COUNT_MISMATCH = "count_mismatch"
+    STAGE_TIMEOUT = "stage_timeout"
+
+
 class Child(Base):
     __tablename__ = "children"
 
@@ -157,4 +170,47 @@ class Alert(Base):
     created_at = Column(DateTime, default=datetime.now)
 
     trip = relationship("Trip", back_populates="alerts")
+    child = relationship("Child")
+
+
+ACCOUNTABILITY_STATUS_NAME = {
+    AccountabilityStatus.PENDING_SUBMISSION: "待回填",
+    AccountabilityStatus.PENDING_REVIEW: "待核实",
+    AccountabilityStatus.CLOSED: "已闭环",
+    AccountabilityStatus.REJECTED: "已驳回",
+}
+
+DISCONNECTION_TYPE_NAME = {
+    DisconnectionType.CHILD_MISSING: "孩子失联",
+    DisconnectionType.COUNT_MISMATCH: "人数异常",
+    DisconnectionType.STAGE_TIMEOUT: "交接超时",
+}
+
+
+class AccountabilityRecord(Base):
+    __tablename__ = "accountability_records"
+
+    id = Column(Integer, primary_key=True, index=True)
+    trip_id = Column(Integer, ForeignKey("trips.id"), nullable=False, index=True)
+    alert_id = Column(Integer, ForeignKey("alerts.id"), index=True)
+    from_stage = Column(Enum(HandoverStage), index=True)
+    to_stage = Column(Enum(HandoverStage), nullable=False, index=True)
+    child_id = Column(Integer, ForeignKey("children.id"), index=True)
+    disconnection_type = Column(Enum(DisconnectionType), nullable=False, index=True)
+    responsible_person = Column(String(100), nullable=False, index=True)
+    stop_name = Column(String(100), index=True)
+    route_name = Column(String(100), index=True)
+    vehicle_no = Column(String(50))
+    description = Column(Text, nullable=False)
+    status = Column(Enum(AccountabilityStatus), default=AccountabilityStatus.PENDING_SUBMISSION, index=True)
+    situation_explanation = Column(Text)
+    rectification_measures = Column(Text)
+    submitted_at = Column(DateTime)
+    reviewer = Column(String(100))
+    review_comment = Column(Text)
+    reviewed_at = Column(DateTime)
+    created_at = Column(DateTime, default=datetime.now)
+
+    trip = relationship("Trip")
+    alert = relationship("Alert")
     child = relationship("Child")

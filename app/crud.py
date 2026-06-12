@@ -5,8 +5,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy import and_, func
 
 from .models import (
-    Child, Trip, HandoverRecord, ChildHandoverDetail, Alert,
+    Child, Trip, HandoverRecord, ChildHandoverDetail, Alert, AccountabilityRecord,
     Direction, HandoverStage, AlertType, AlertStatus,
+    AccountabilityStatus, DisconnectionType,
     STAGE_ORDER, STAGE_NAME, STAGE_TIMEOUT_MINUTES,
 )
 from . import schemas
@@ -115,6 +116,45 @@ def _check_stage_consistency(db: Session, trip: Trip, record: HandoverRecord):
             _find_missing_children_and_alert(db, trip, prev_stage, prev_record, record)
 
 
+def _create_accountability_record(
+    db: Session,
+    trip: Trip,
+    from_stage: Optional[HandoverStage],
+    to_stage: HandoverStage,
+    disconnection_type: DisconnectionType,
+    responsible_person: str,
+    description: str,
+    child_id: Optional[int] = None,
+    alert_id: Optional[int] = None,
+) -> AccountabilityRecord:
+    stop_name = None
+    if to_stage in (HandoverStage.PARENT_HANDOVER, HandoverStage.PARENT_PICKUP):
+        stop_name = "村口接送站"
+    elif to_stage in (HandoverStage.BOARDING_CHECK, HandoverStage.ALIGHTING_CHECK):
+        stop_name = "车上点名"
+    elif to_stage in (HandoverStage.SCHOOL_HANDOVER, HandoverStage.SCHOOL_PICKUP):
+        stop_name = "学校门口"
+
+    record = AccountabilityRecord(
+        trip_id=trip.id,
+        alert_id=alert_id,
+        from_stage=from_stage,
+        to_stage=to_stage,
+        child_id=child_id,
+        disconnection_type=disconnection_type,
+        responsible_person=responsible_person,
+        stop_name=stop_name,
+        route_name=trip.route_name,
+        vehicle_no=trip.vehicle_no,
+        description=description,
+        status=AccountabilityStatus.PENDING_SUBMISSION,
+        created_at=datetime.now(),
+    )
+    db.add(record)
+    db.flush()
+    return record
+
+
 def _find_missing_children_and_alert(
     db: Session,
     trip: Trip,
@@ -147,6 +187,15 @@ def _find_missing_children_and_alert(
             triggered_at=datetime.now(),
         )
         db.add(alert)
+        db.flush()
+        _create_accountability_record(
+            db, trip, stage, curr_record.stage,
+            DisconnectionType.CHILD_MISSING,
+            prev_record.handover_to or prev_record.handover_from or "未知责任人",
+            f"孩子【{child_name}】在【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接中失联，上一棒在册本棒未到",
+            child_id=cid,
+            alert_id=alert.id,
+        )
 
     extra_ids = curr_child_ids - prev_child_ids
     for cid in extra_ids:
@@ -163,6 +212,15 @@ def _find_missing_children_and_alert(
             triggered_at=datetime.now(),
         )
         db.add(alert)
+        db.flush()
+        _create_accountability_record(
+            db, trip, stage, curr_record.stage,
+            DisconnectionType.COUNT_MISMATCH,
+            curr_record.handover_from or curr_record.handover_to or "未知责任人",
+            f"孩子【{child_name}】在【{STAGE_NAME[curr_record.stage]}】阶段突然出现，但上一棒无登记记录",
+            child_id=cid,
+            alert_id=alert.id,
+        )
 
     if missing_ids or extra_ids:
         alert = Alert(
@@ -175,6 +233,14 @@ def _find_missing_children_and_alert(
             triggered_at=datetime.now(),
         )
         db.add(alert)
+        db.flush()
+        _create_accountability_record(
+            db, trip, stage, curr_record.stage,
+            DisconnectionType.STAGE_TIMEOUT,
+            prev_record.handover_to or prev_record.handover_from or "未知责任人",
+            f"【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接环节异常，缺失{len(missing_ids)}人，多出{len(extra_ids)}人",
+            alert_id=alert.id,
+        )
 
 
 def create_handover_record(db: Session, obj_in: schemas.HandoverRecordCreate) -> HandoverRecord:
@@ -475,3 +541,160 @@ def list_dates_with_data(db: Session) -> List[date]:
         .all()
     )
     return [r[0] for r in rows]
+
+
+def get_accountability(db: Session, record_id: int) -> Optional[AccountabilityRecord]:
+    return db.query(AccountabilityRecord).filter(AccountabilityRecord.id == record_id).first()
+
+
+def list_accountability_records(
+    db: Session,
+    status: Optional[AccountabilityStatus] = None,
+    responsible_person: Optional[str] = None,
+    stop_name: Optional[str] = None,
+    disconnection_type: Optional[DisconnectionType] = None,
+    trip_date: Optional[date] = None,
+    skip: int = 0,
+    limit: int = 100,
+) -> List[AccountabilityRecord]:
+    query = db.query(AccountabilityRecord).join(Trip, AccountabilityRecord.trip_id == Trip.id)
+    if status:
+        query = query.filter(AccountabilityRecord.status == status)
+    if responsible_person:
+        query = query.filter(AccountabilityRecord.responsible_person == responsible_person)
+    if stop_name:
+        query = query.filter(AccountabilityRecord.stop_name == stop_name)
+    if disconnection_type:
+        query = query.filter(AccountabilityRecord.disconnection_type == disconnection_type)
+    if trip_date:
+        query = query.filter(Trip.trip_date == trip_date)
+    return query.order_by(AccountabilityRecord.created_at.desc()).offset(skip).limit(limit).all()
+
+
+def create_accountability_record(
+    db: Session, obj_in: schemas.AccountabilityRecordCreate
+) -> AccountabilityRecord:
+    db_obj = AccountabilityRecord(
+        **obj_in.model_dump(),
+        status=AccountabilityStatus.PENDING_SUBMISSION,
+        created_at=datetime.now(),
+    )
+    db.add(db_obj)
+    db.commit()
+    db.refresh(db_obj)
+    return db_obj
+
+
+def submit_accountability(
+    db: Session, record_id: int, obj_in: schemas.AccountabilityRecordSubmit
+) -> Optional[AccountabilityRecord]:
+    record = get_accountability(db, record_id)
+    if not record:
+        return None
+    if record.status not in (
+        AccountabilityStatus.PENDING_SUBMISSION,
+        AccountabilityStatus.REJECTED,
+    ):
+        raise ValueError("当前状态不可提交，仅待回填或已驳回状态可提交")
+    record.situation_explanation = obj_in.situation_explanation
+    record.rectification_measures = obj_in.rectification_measures
+    record.submitted_at = datetime.now()
+    record.status = AccountabilityStatus.PENDING_REVIEW
+    db.commit()
+    db.refresh(record)
+    return record
+
+
+def review_accountability(
+    db: Session, record_id: int, obj_in: schemas.AccountabilityRecordReview
+) -> Optional[AccountabilityRecord]:
+    record = get_accountability(db, record_id)
+    if not record:
+        return None
+    if record.status != AccountabilityStatus.PENDING_REVIEW:
+        raise ValueError("当前状态不可审核，仅待核实状态可审核")
+    record.reviewer = obj_in.reviewer
+    record.review_comment = obj_in.review_comment
+    record.reviewed_at = datetime.now()
+    record.status = AccountabilityStatus.CLOSED if obj_in.passed else AccountabilityStatus.REJECTED
+    db.commit()
+    db.refresh(record)
+    return record
+
+
+def compute_disconnection_stats(
+    db: Session, start_date: date, end_date: date
+) -> schemas.DisconnectionStats:
+    query = (
+        db.query(AccountabilityRecord)
+        .join(Trip, AccountabilityRecord.trip_id == Trip.id)
+        .filter(and_(Trip.trip_date >= start_date, Trip.trip_date <= end_date))
+    )
+    records = query.all()
+
+    total = len(records)
+    pending_submission = sum(1 for r in records if r.status == AccountabilityStatus.PENDING_SUBMISSION)
+    pending_review = sum(1 for r in records if r.status == AccountabilityStatus.PENDING_REVIEW)
+    closed = sum(1 for r in records if r.status == AccountabilityStatus.CLOSED)
+    rejected = sum(1 for r in records if r.status == AccountabilityStatus.REJECTED)
+
+    by_type = {
+        "child_missing": sum(1 for r in records if r.disconnection_type == DisconnectionType.CHILD_MISSING),
+        "count_mismatch": sum(1 for r in records if r.disconnection_type == DisconnectionType.COUNT_MISMATCH),
+        "stage_timeout": sum(1 for r in records if r.disconnection_type == DisconnectionType.STAGE_TIMEOUT),
+    }
+
+    person_map = {}
+    for r in records:
+        name = r.responsible_person or "未知"
+        if name not in person_map:
+            person_map[name] = schemas.PersonStats(person_name=name)
+        ps = person_map[name]
+        ps.total_count += 1
+        if r.status == AccountabilityStatus.PENDING_SUBMISSION:
+            ps.pending_submission += 1
+        elif r.status == AccountabilityStatus.PENDING_REVIEW:
+            ps.pending_review += 1
+        elif r.status == AccountabilityStatus.CLOSED:
+            ps.closed += 1
+        elif r.status == AccountabilityStatus.REJECTED:
+            ps.rejected += 1
+        if r.disconnection_type == DisconnectionType.CHILD_MISSING:
+            ps.child_missing_count += 1
+        elif r.disconnection_type == DisconnectionType.COUNT_MISMATCH:
+            ps.count_mismatch_count += 1
+        elif r.disconnection_type == DisconnectionType.STAGE_TIMEOUT:
+            ps.stage_timeout_count += 1
+
+    by_person = sorted(person_map.values(), key=lambda x: x.total_count, reverse=True)
+
+    stop_map = {}
+    for r in records:
+        sn = r.stop_name or "未知站点"
+        if sn not in stop_map:
+            stop_map[sn] = schemas.StopStats(stop_name=sn)
+        ss = stop_map[sn]
+        ss.total_count += 1
+        if r.disconnection_type == DisconnectionType.CHILD_MISSING:
+            ss.child_missing_count += 1
+        elif r.disconnection_type == DisconnectionType.COUNT_MISMATCH:
+            ss.count_mismatch_count += 1
+        elif r.disconnection_type == DisconnectionType.STAGE_TIMEOUT:
+            ss.stage_timeout_count += 1
+        if r.responsible_person and r.responsible_person not in ss.responsible_persons:
+            ss.responsible_persons.append(r.responsible_person)
+
+    by_stop = sorted(stop_map.values(), key=lambda x: x.total_count, reverse=True)
+
+    return schemas.DisconnectionStats(
+        start_date=start_date,
+        end_date=end_date,
+        total_records=total,
+        pending_submission=pending_submission,
+        pending_review=pending_review,
+        closed=closed,
+        rejected=rejected,
+        by_person=by_person,
+        by_stop=by_stop,
+        by_type=by_type,
+    )

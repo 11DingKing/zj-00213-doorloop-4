@@ -4,8 +4,8 @@ from typing import List
 from sqlalchemy.orm import Session
 
 from .models import (
-    Child, Trip, HandoverRecord, ChildHandoverDetail,
-    Direction, HandoverStage,
+    Child, Trip, HandoverRecord, ChildHandoverDetail, AccountabilityRecord,
+    Direction, HandoverStage, AccountabilityStatus,
 )
 from . import schemas, crud
 
@@ -233,13 +233,56 @@ def run_seed(db: Session, days: int = 5, children_count: int = 40) -> dict:
 
         trips_per_day.append({"date": str(d), "trips": day_trips})
 
-    alerts_count = db.query(HandoverRecord).count()
-    alerts_count = db.query(ChildHandoverDetail).count()
+    handover_count = db.query(HandoverRecord).count()
+    detail_count = db.query(ChildHandoverDetail).count()
+
+    all_accountability = db.query(AccountabilityRecord).all()
+    for idx, rec in enumerate(all_accountability):
+        flow = idx % 4
+        if flow == 0:
+            continue
+        elif flow == 1:
+            rec.situation_explanation = "当时路口拥堵，家长晚到，已电话沟通确认孩子安全。"
+            rec.rectification_measures = "后续提前15分钟提醒家长，增加路口志愿者引导。"
+            rec.submitted_at = rec.created_at + timedelta(hours=1)
+            rec.status = AccountabilityStatus.PENDING_REVIEW
+        elif flow == 2:
+            rec.situation_explanation = "车辆中途临时故障，临时换车导致交接延迟。"
+            rec.rectification_measures = "已安排车辆定期保养，备用车辆随时待命，建立应急调度机制。"
+            rec.submitted_at = rec.created_at + timedelta(minutes=40)
+            rec.status = AccountabilityStatus.CLOSED
+            rec.reviewer = "张主任"
+            rec.review_comment = "情况属实，整改措施到位，予以闭环。"
+            rec.reviewed_at = rec.submitted_at + timedelta(hours=2)
+        elif flow == 3:
+            rec.situation_explanation = "学生自行请假，但未在系统登记。"
+            rec.rectification_measures = "后续加强请假流程培训，要求必须提前在系统报备。"
+            rec.submitted_at = rec.created_at + timedelta(hours=2)
+            rec.status = AccountabilityStatus.REJECTED
+            rec.reviewer = "李校长"
+            rec.review_comment = "整改措施不够具体，请重新提交更详细的改进方案。"
+            rec.reviewed_at = rec.submitted_at + timedelta(hours=3)
+    db.commit()
+
+    accountability_total = len(all_accountability)
+    accountability_pending_submission = sum(1 for r in all_accountability if r.status == AccountabilityStatus.PENDING_SUBMISSION)
+    accountability_pending_review = sum(1 for r in all_accountability if r.status == AccountabilityStatus.PENDING_REVIEW)
+    accountability_closed = sum(1 for r in all_accountability if r.status == AccountabilityStatus.CLOSED)
+    accountability_rejected = sum(1 for r in all_accountability if r.status == AccountabilityStatus.REJECTED)
 
     return {
         "dates": [str(d) for d in seed_dates],
         "children_count": len(children),
         "total_trips": total_trips,
         "total_records": total_records,
+        "handover_count": handover_count,
+        "detail_count": detail_count,
         "trips_per_day": trips_per_day,
+        "accountability": {
+            "total": accountability_total,
+            "pending_submission": accountability_pending_submission,
+            "pending_review": accountability_pending_review,
+            "closed": accountability_closed,
+            "rejected": accountability_rejected,
+        },
     }
