@@ -104,7 +104,7 @@ def _validate_stage_order(db: Session, trip: Trip, stage: HandoverStage) -> Tupl
     return True, ""
 
 
-def _check_and_create_timeout_alerts(db: Session, trip: Trip, record: HandoverRecord):
+def _check_stage_consistency(db: Session, trip: Trip, record: HandoverRecord):
     order = STAGE_ORDER[trip.direction]
     current_idx = order.index(record.stage)
 
@@ -112,10 +112,7 @@ def _check_and_create_timeout_alerts(db: Session, trip: Trip, record: HandoverRe
         prev_stage = order[current_idx - 1]
         prev_record = get_record_by_trip_and_stage(db, trip.id, prev_stage)
         if prev_record:
-            diff_minutes = (record.handover_time - prev_record.handover_time).total_seconds() / 60
-            timeout_limit = STAGE_TIMEOUT_MINUTES.get(prev_stage, 30)
-            if diff_minutes > timeout_limit:
-                _find_missing_children_and_alert(db, trip, prev_stage, prev_record, record)
+            _find_missing_children_and_alert(db, trip, prev_stage, prev_record, record)
 
 
 def _find_missing_children_and_alert(
@@ -207,7 +204,6 @@ def create_handover_record(db: Session, obj_in: schemas.HandoverRecordCreate) ->
 
     for detail_in in obj_in.child_details:
         detail = ChildHandoverDetail(
-            record_id=db_record.id,
             child_id=detail_in.child_id,
             stage=obj_in.stage,
             trip_id=obj_in.trip_id,
@@ -215,9 +211,11 @@ def create_handover_record(db: Session, obj_in: schemas.HandoverRecordCreate) ->
             handover_time=obj_in.handover_time,
             remark=detail_in.remark,
         )
-        db.add(detail)
+        db_record.details.append(detail)
 
-    _check_and_create_timeout_alerts(db, trip, db_record)
+    db.flush()
+
+    _check_stage_consistency(db, trip, db_record)
 
     order = STAGE_ORDER[trip.direction]
     if db_record.stage == order[-1]:
@@ -293,7 +291,6 @@ def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
                 diff = (record.handover_time - prev_record.handover_time).total_seconds() / 60
                 if diff > STAGE_TIMEOUT_MINUTES.get(prev_stage, 30):
                     timeout = True
-                    has_disconnection = True
 
         stage_completion[stage.value] = {
             "stage_name": STAGE_NAME[stage],
@@ -302,8 +299,11 @@ def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
             "record_id": record.id if record else None,
         }
 
-    unresolved_alerts = [a for a in alerts if a.alert_type in (AlertType.STAGE_TIMEOUT, AlertType.CHILD_MISSING)]
-    if unresolved_alerts:
+    disconnection_alerts = [
+        a for a in alerts
+        if a.alert_type in (AlertType.CHILD_MISSING, AlertType.COUNT_MISMATCH, AlertType.STAGE_TIMEOUT)
+    ]
+    if disconnection_alerts:
         has_disconnection = True
 
     return {

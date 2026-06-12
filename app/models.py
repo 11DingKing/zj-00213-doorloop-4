@@ -42,12 +42,12 @@ STAGE_NAME = {
 }
 
 STAGE_TIMEOUT_MINUTES = {
-    HandoverStage.PARENT_HANDOVER: 30,
-    HandoverStage.BOARDING_CHECK: 15,
-    HandoverStage.SCHOOL_HANDOVER: 20,
-    HandoverStage.SCHOOL_PICKUP: 30,
-    HandoverStage.ALIGHTING_CHECK: 15,
-    HandoverStage.PARENT_PICKUP: 30,
+    HandoverStage.PARENT_HANDOVER: 45,
+    HandoverStage.BOARDING_CHECK: 60,
+    HandoverStage.SCHOOL_HANDOVER: 30,
+    HandoverStage.SCHOOL_PICKUP: 60,
+    HandoverStage.ALIGHTING_CHECK: 30,
+    HandoverStage.PARENT_PICKUP: 45,
 }
 
 
