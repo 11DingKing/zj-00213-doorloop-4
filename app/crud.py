@@ -44,6 +44,7 @@ def list_trips(
     skip: int = 0,
     limit: int = 100,
 ) -> List[Trip]:
+    _check_all_active_timeouts(db)
     query = db.query(Trip)
     if trip_date:
         query = query.filter(Trip.trip_date == trip_date)
@@ -223,24 +224,35 @@ def _find_missing_children_and_alert(
         )
 
     if missing_ids or extra_ids:
-        alert = Alert(
-            trip_id=trip.id,
-            stage=curr_record.stage,
-            alert_type=AlertType.STAGE_TIMEOUT,
-            alert_level=2,
-            message=f"【脱节】【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接超时或人数不一致，缺失{len(missing_ids)}人，多出{len(extra_ids)}人，请立即追查！",
-            status=AlertStatus.PENDING,
-            triggered_at=datetime.now(),
+        existing_timeout = (
+            db.query(Alert)
+            .filter(and_(
+                Alert.trip_id == trip.id,
+                Alert.stage == stage,
+                Alert.alert_type == AlertType.STAGE_TIMEOUT,
+                Alert.status == AlertStatus.PENDING,
+            ))
+            .first()
         )
-        db.add(alert)
-        db.flush()
-        _create_accountability_record(
-            db, trip, stage, curr_record.stage,
-            DisconnectionType.STAGE_TIMEOUT,
-            prev_record.handover_to or prev_record.handover_from or "未知责任人",
-            f"【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接环节异常，缺失{len(missing_ids)}人，多出{len(extra_ids)}人",
-            alert_id=alert.id,
-        )
+        if not existing_timeout:
+            alert = Alert(
+                trip_id=trip.id,
+                stage=curr_record.stage,
+                alert_type=AlertType.STAGE_TIMEOUT,
+                alert_level=2,
+                message=f"【脱节】【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接超时或人数不一致，缺失{len(missing_ids)}人，多出{len(extra_ids)}人，请立即追查！",
+                status=AlertStatus.PENDING,
+                triggered_at=datetime.now(),
+            )
+            db.add(alert)
+            db.flush()
+            _create_accountability_record(
+                db, trip, stage, curr_record.stage,
+                DisconnectionType.STAGE_TIMEOUT,
+                prev_record.handover_to or prev_record.handover_from or "未知责任人",
+                f"【{STAGE_NAME[stage]}】→【{STAGE_NAME[curr_record.stage]}】交接环节异常，缺失{len(missing_ids)}人，多出{len(extra_ids)}人",
+                alert_id=alert.id,
+            )
 
 
 def create_handover_record(db: Session, obj_in: schemas.HandoverRecordCreate) -> HandoverRecord:
@@ -387,6 +399,7 @@ def list_alerts(
     skip: int = 0,
     limit: int = 100,
 ) -> List[Alert]:
+    _check_all_active_timeouts(db)
     query = db.query(Alert).join(Trip, Alert.trip_id == Trip.id)
     if status:
         query = query.filter(Alert.status == status)
@@ -410,7 +423,38 @@ def update_alert(db: Session, alert_id: int, obj_in: schemas.AlertUpdate) -> Opt
         setattr(alert, k, v)
     db.commit()
     db.refresh(alert)
+
+    trip = get_trip(db, alert.trip_id)
+    if trip and not trip.is_closed:
+        _finalize_trip(db, trip)
+        db.commit()
+
     return alert
+
+
+def _trip_has_disconnection(db: Session, trip_id: int) -> bool:
+    alerts = (
+        db.query(Alert)
+        .filter(and_(
+            Alert.trip_id == trip_id,
+            Alert.alert_type.in_([AlertType.CHILD_MISSING, AlertType.COUNT_MISMATCH, AlertType.STAGE_TIMEOUT]),
+            Alert.status == AlertStatus.PENDING,
+        ))
+        .all()
+    )
+    return len(alerts) > 0
+
+
+def _trip_ever_had_disconnection(db: Session, trip_id: int) -> bool:
+    alerts = (
+        db.query(Alert)
+        .filter(and_(
+            Alert.trip_id == trip_id,
+            Alert.alert_type.in_([AlertType.CHILD_MISSING, AlertType.COUNT_MISMATCH, AlertType.STAGE_TIMEOUT]),
+        ))
+        .all()
+    )
+    return len(alerts) > 0
 
 
 def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
@@ -418,12 +462,13 @@ def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
     if not trip:
         return None
 
+    _check_active_timeouts(db, trip)
+
     records = list_records_by_trip(db, trip_id)
     alerts = db.query(Alert).filter(Alert.trip_id == trip_id, Alert.status == AlertStatus.PENDING).all()
 
     order = STAGE_ORDER[trip.direction]
     stage_completion = {}
-    has_disconnection = False
 
     for i, stage in enumerate(order):
         record = get_record_by_trip_and_stage(db, trip_id, stage)
@@ -438,6 +483,14 @@ def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
                 if diff > STAGE_TIMEOUT_MINUTES.get(prev_stage, 30):
                     timeout = True
 
+        if not done and i > 0:
+            prev_stage = order[i - 1]
+            prev_record = get_record_by_trip_and_stage(db, trip_id, prev_stage)
+            if prev_record:
+                diff = (datetime.now() - prev_record.handover_time).total_seconds() / 60
+                if diff > STAGE_TIMEOUT_MINUTES.get(prev_stage, 30):
+                    timeout = True
+
         stage_completion[stage.value] = {
             "stage_name": STAGE_NAME[stage],
             "done": done,
@@ -445,12 +498,7 @@ def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
             "record_id": record.id if record else None,
         }
 
-    disconnection_alerts = [
-        a for a in alerts
-        if a.alert_type in (AlertType.CHILD_MISSING, AlertType.COUNT_MISMATCH, AlertType.STAGE_TIMEOUT)
-    ]
-    if disconnection_alerts:
-        has_disconnection = True
+    has_disconnection = _trip_has_disconnection(db, trip_id)
 
     return {
         "trip": trip,
@@ -464,19 +512,35 @@ def get_trip_detail(db: Session, trip_id: int) -> Optional[dict]:
 def compute_daily_stats(db: Session, stat_date: date) -> schemas.DailyStats:
     trips = db.query(Trip).filter(Trip.trip_date == stat_date).all()
 
+    _check_all_active_timeouts(db)
+
+    for trip in trips:
+        if not trip.is_closed:
+            _finalize_trip(db, trip)
+    db.commit()
+
     total = len(trips)
     go_trips = sum(1 for t in trips if t.direction == Direction.GO)
     return_trips = sum(1 for t in trips if t.direction == Direction.RETURN)
 
     completed = 0
     disconnection_count = 0
+    ever_disconnection_count = 0
+    in_progress_count = 0
 
     for trip in trips:
-        detail = get_trip_detail(db, trip.id)
-        if trip.is_closed:
-            completed += 1
-        if detail and detail["has_disconnection"]:
+        has_disconnection = _trip_has_disconnection(db, trip.id)
+        ever_had = _trip_ever_had_disconnection(db, trip.id)
+
+        if has_disconnection:
             disconnection_count += 1
+        elif trip.is_closed:
+            completed += 1
+        else:
+            in_progress_count += 1
+
+        if ever_had:
+            ever_disconnection_count += 1
 
     completion_rate = (completed / total * 100) if total > 0 else 0.0
 
@@ -492,6 +556,8 @@ def compute_daily_stats(db: Session, stat_date: date) -> schemas.DailyStats:
         total_trips=total,
         completed_trips=completed,
         disconnection_count=disconnection_count,
+        ever_disconnection_count=ever_disconnection_count,
+        in_progress_count=in_progress_count,
         completion_rate=round(completion_rate, 2),
         go_trips=go_trips,
         return_trips=return_trips,

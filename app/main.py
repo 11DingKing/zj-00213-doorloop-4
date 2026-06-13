@@ -158,6 +158,8 @@ def get_stats_range(
     total_trips = sum(s.total_trips for s in result)
     total_completed = sum(s.completed_trips for s in result)
     total_disconnect = sum(s.disconnection_count for s in result)
+    total_ever_disconnect = sum(s.ever_disconnection_count for s in result)
+    total_in_progress = sum(s.in_progress_count for s in result)
     overall_rate = (total_completed / total_trips * 100) if total_trips > 0 else 0.0
     return {
         "daily": result,
@@ -168,6 +170,8 @@ def get_stats_range(
             "total_trips": total_trips,
             "total_completed": total_completed,
             "total_disconnection": total_disconnect,
+            "total_ever_disconnection": total_ever_disconnect,
+            "total_in_progress": total_in_progress,
             "overall_completion_rate": round(overall_rate, 2),
         },
     }

@@ -158,6 +158,8 @@ class DailyStats(BaseModel):
     total_trips: int = 0
     completed_trips: int = 0
     disconnection_count: int = 0
+    ever_disconnection_count: int = 0
+    in_progress_count: int = 0
     completion_rate: float = 0.0
     go_trips: int = 0
     return_trips: int = 0
