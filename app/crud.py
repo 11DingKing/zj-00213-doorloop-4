@@ -292,10 +292,90 @@ def create_handover_record(db: Session, obj_in: schemas.HandoverRecordCreate) ->
     return db_record
 
 
+def _check_active_timeouts(db: Session, trip: Trip) -> bool:
+    order = STAGE_ORDER[trip.direction]
+    now = datetime.now()
+    timeout_triggered = False
+
+    for i in range(len(order) - 1):
+        curr_stage = order[i]
+        next_stage = order[i + 1]
+        curr_record = get_record_by_trip_and_stage(db, trip.id, curr_stage)
+        next_record = get_record_by_trip_and_stage(db, trip.id, next_stage)
+
+        if curr_record and not next_record:
+            diff_minutes = (now - curr_record.handover_time).total_seconds() / 60
+            timeout_limit = STAGE_TIMEOUT_MINUTES.get(curr_stage, 30)
+
+            if diff_minutes > timeout_limit:
+                existing_alert = (
+                    db.query(Alert)
+                    .filter(and_(
+                        Alert.trip_id == trip.id,
+                        Alert.stage == curr_stage,
+                        Alert.alert_type == AlertType.STAGE_TIMEOUT,
+                        Alert.status == AlertStatus.PENDING,
+                    ))
+                    .first()
+                )
+
+                if not existing_alert:
+                    alert = Alert(
+                        trip_id=trip.id,
+                        stage=curr_stage,
+                        alert_type=AlertType.STAGE_TIMEOUT,
+                        alert_level=2,
+                        message=(
+                            f"【超时预警】【{STAGE_NAME[curr_stage]}】→【{STAGE_NAME[next_stage]}】"
+                            f"交接已超时 {int(diff_minutes - timeout_limit)} 分钟！"
+                            f"本棒已完成但下一棒迟迟未交接，请立即确认孩子状态。"
+                        ),
+                        status=AlertStatus.PENDING,
+                        triggered_at=now,
+                    )
+                    db.add(alert)
+                    db.flush()
+                    _create_accountability_record(
+                        db, trip, curr_stage, next_stage,
+                        DisconnectionType.STAGE_TIMEOUT,
+                        curr_record.handover_to or curr_record.handover_from or "未知责任人",
+                        (
+                            f"【{STAGE_NAME[curr_stage]}】→【{STAGE_NAME[next_stage]}】"
+                            f"交接超时 {int(diff_minutes)} 分钟未完成，下一棒无人交接"
+                        ),
+                        alert_id=alert.id,
+                    )
+                    timeout_triggered = True
+
+    if timeout_triggered:
+        db.commit()
+    return timeout_triggered
+
+
+def _check_all_active_timeouts(db: Session):
+    open_trips = db.query(Trip).filter(Trip.is_closed == False).all()
+    for trip in open_trips:
+        _check_active_timeouts(db, trip)
+
+
 def _finalize_trip(db: Session, trip: Trip):
     order = STAGE_ORDER[trip.direction]
     all_done = all(get_record_by_trip_and_stage(db, trip.id, s) for s in order)
-    if all_done:
+
+    if not all_done:
+        return
+
+    pending_alerts = (
+        db.query(Alert)
+        .filter(and_(
+            Alert.trip_id == trip.id,
+            Alert.status == AlertStatus.PENDING,
+            Alert.alert_type.in_([AlertType.CHILD_MISSING, AlertType.COUNT_MISMATCH, AlertType.STAGE_TIMEOUT]),
+        ))
+        .all()
+    )
+
+    if not pending_alerts:
         trip.is_closed = True
         trip.closed_at = datetime.now()
 
